@@ -106,6 +106,10 @@ section { margin-top: 44px; }
 section > h2 { font-size: 18px; font-weight: 650; margin: 0 0 4px; letter-spacing: -0.01em; }
 section > .sub { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
 .cardtitle { font-size: 15px; font-weight: 650; margin: 0 0 10px; }
+.seasonnote {
+  color: var(--ink-2); font-size: 13.5px; margin: 0 0 16px; padding: 10px 14px;
+  border: 1px solid var(--border); border-left: 3px solid var(--series-2); border-radius: 8px;
+}
 .card > .sub { color: var(--muted); font-size: 12.5px; margin: -6px 0 12px; }
 .minih { font-size: 13px; font-weight: 600; margin: 8px 0; color: var(--ink-2); }
 .morebtn {
@@ -198,6 +202,7 @@ details.meth > summary:hover { text-decoration: underline; }
 
 /* ---- top lists ---- */
 .cols2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.cols2[hidden] { display: none; }
 /* Grid items default to min-width:auto, so one wide table inside a column
    stretches the whole track — and, on a phone, the page with it. */
 .cols2 > * { min-width: 0; }
@@ -425,6 +430,7 @@ table.tbl.exp td.namecell span { overflow: hidden; text-overflow: ellipsis; }
 }
 .badge.s-in { color: var(--accent-ink); }
 .badge.s-fading { color: var(--series-2); }
+.badge.s-paused, .badge.s-seasonal { color: var(--ink-2); }
 .badge.s-recurrent { color: var(--ink-2); }
 .badge.s-dormant { color: var(--muted); }
 

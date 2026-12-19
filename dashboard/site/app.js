@@ -31,6 +31,9 @@ let turnoverBack = 30;      // how far back the turnover panel compares against
 let S_FIRST, S_LAST;        // Float64Array: first / last play, epoch ms
 let S_N7, S_N30, S_N90;     // Int32Array: plays in the trailing 7 / 30 / 90 days
 let S_NWIN, S_NPREV;        // Int32Array: plays in this and the previous rotation window
+let S_NREG;                 // Int32Array: plays in the regular window a takeover interrupted, or null
+let TAKEOVERS = [];         // holiday playlist spans, ascending: {a, b, ...build.py's fields}, ms
+let IS_HOLIDAY;             // Set of song ids that are holiday music
 let PREV_SAME;              // Int32Array: index of the previous play of the same song, or -1
 let S_RANK;                 // Int32Array: all-time chart position, ties sharing a place
 
@@ -181,6 +184,9 @@ function writeURL() {
   ARTIST_RANK = [...ARTISTS.entries()].sort((a, b) => b[1].total - a[1].total).map(e => e[0]);
   ARTIST_RANK.forEach((name, i) => { ARTISTS.get(name).rank = i + 1; });
 
+  TAKEOVERS = META.holiday.seasons.filter(s => s.takeover).map(s =>
+    ({ ...s.takeover, year: s.year, a: s.takeover.from_min * 60000, b: s.takeover.to_min * 60000 }));
+  IS_HOLIDAY = new Set(META.holiday.songs);
   computeSongStats();
   readURL();          // before anything renders, so the page comes up shared-state
 
@@ -283,6 +289,51 @@ function coverPlay(sid, art, label, cls) {
   return wrap;
 }
 
+// ---------- rotation windows ----------
+// Around Christmas the station swaps in a different playlist. These mirror the
+// functions of the same names in build.py, so a pool computed here and one
+// computed there always mean the same thing: "in rotation" is judged on the
+// holiday playlist while it runs, and on regular days, stepping over the
+// holidays, the rest of the year. Windows include both ends.
+const takeoverAt = ms => TAKEOVERS.find(t => ms >= t.a && ms <= t.b);
+function regularStart(end, days) {
+  let start = end - days * DAY_MS;
+  for (let i = TAKEOVERS.length - 1; i >= 0; i--) {
+    const { a, b } = TAKEOVERS[i];
+    if (a >= end) continue;
+    if (b <= start) break;
+    start -= b - a;
+  }
+  return start;
+}
+const scaledMin = days =>
+  Math.max(1, Math.floor(META.rotation.base_min_plays * days / META.rotation.base_days + 0.5));
+function rotationWindow(end) {
+  const days = META.rotation.base_days, t = takeoverAt(end);
+  if (!t) return { from: regularStart(end, days), to: end, holiday: false, days };
+  const from = Math.max(t.a, end - days * DAY_MS);
+  return { from, to: end, holiday: true, days: Math.max(1, (end - from) / DAY_MS) };
+}
+// The window before a given one: last year's holiday playlist, or the 28
+// regular days before these.
+function windowBefore(w) {
+  if (!w.holiday) return { from: regularStart(w.from, w.days), to: w.from - 60000,
+                           holiday: false, days: w.days };
+  const i = TAKEOVERS.indexOf(takeoverAt(w.to));
+  return i > 0 ? rotationWindow(TAKEOVERS[i - 1].b) : null;
+}
+function countsIn(w) {
+  const counts = new Int32Array(SONGS.length);
+  if (!w) return counts;
+  for (let i = firstIdxAtOrAfter(w.from); i < N && T[i] <= w.to; i++)
+    if (w.holiday || !takeoverAt(T[i])) counts[SID[i]]++;
+  return counts;
+}
+const dayName = iso => new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric" })
+  .format(new Date(iso + "T12:00:00"));
+// Hours to the nearest whole one, for the repeat floor.
+const floorHours = m => `${Math.round(m / 60)} hours`;
+
 // ---------- per-song stats ----------
 // Windows are measured back from the last logged play, not from wall-clock
 // now, so a stale build reports "this week" against the week it actually has.
@@ -291,7 +342,6 @@ function computeSongStats() {
   S_FIRST = new Float64Array(M);
   S_LAST = new Float64Array(M);
   S_N7 = new Int32Array(M); S_N30 = new Int32Array(M); S_N90 = new Int32Array(M);
-  S_NWIN = new Int32Array(M); S_NPREV = new Int32Array(M);
   PREV_SAME = new Int32Array(N).fill(-1);
 
   // Position in the all-time chart. songs.json arrives ordered by total plays
@@ -305,10 +355,12 @@ function computeSongStats() {
   for (let i = 0; i < M; i++)
     S_RANK[i] = (i > 0 && SONGS[i][3] === SONGS[i - 1][3]) ? S_RANK[i - 1] : i + 1;
 
-  const win = META.rotation.window_days;
   const end = T[N - 1];
+  const win = rotationWindow(end);
+  S_NWIN = countsIn(win);
+  S_NPREV = countsIn(windowBefore(win));
+  S_NREG = win.holiday ? countsIn(rotationWindow(takeoverAt(end).a - 60000)) : null;
   const c7 = end - 7 * DAY_MS, c30 = end - 30 * DAY_MS, c90 = end - 90 * DAY_MS;
-  const cWin = end - win * DAY_MS, cPrev = end - 2 * win * DAY_MS;
   const lastIdx = new Int32Array(M).fill(-1);
 
   for (let i = 0; i < N; i++) {
@@ -319,8 +371,6 @@ function computeSongStats() {
     if (t >= c90) S_N90[s]++;
     if (t >= c30) S_N30[s]++;
     if (t >= c7) S_N7[s]++;
-    if (t >= cWin) S_NWIN[s]++;
-    else if (t >= cPrev) S_NPREV[s]++;
   }
 }
 
@@ -328,15 +378,26 @@ function computeSongStats() {
 // can never disagree with the tier it appears under.
 const STATUSES = [
   ["in", "In rotation", "at least 3 plays in the last four weeks"],
+  ["paused", "Paused for the holidays", "in the regular rotation, which stops while the holiday playlist runs"],
   ["fading", "Just dropped", "was in rotation last month, isn't now"],
+  ["seasonal", "Seasonal", "holiday music, not in rotation at the moment"],
   ["recurrent", "Recurrent", "still turns up, but below rotation pace"],
   ["dormant", "Dormant", "nothing in 90 days"],
 ];
 function statusOf(sid) {
-  const min = META.rotation.min_plays;
-  if (S_NWIN[sid] >= min) return "in";
-  if (S_NPREV[sid] >= min) return "fading";
+  const rot = META.rotation;
+  if (S_NWIN[sid] >= rot.min_plays) return "in";
+  if (IS_HOLIDAY.has(sid)) return "seasonal";
+  if (rot.holiday) {
+    if (S_NREG[sid] >= rot.base_min_plays) return "paused";
+  } else if (S_NPREV[sid] >= rot.base_min_plays) return "fading";
   return S_N90[sid] > 0 ? "recurrent" : "dormant";
+}
+function statusNote(k) {
+  if (k === "in" && META.rotation.holiday) return "on the holiday playlist that's running now";
+  if (k === "in" && META.rotation.skips_holiday)
+    return "at least 3 plays in the last four weeks of regular programming";
+  return STATUSES.find(s => s[0] === k)[2];
 }
 const statusLabel = k => STATUSES.find(s => s[0] === k)[1];
 
@@ -359,16 +420,26 @@ function renderFindings() {
   const locked = (dn.n_night + dn.n_day) / Math.max(1, dn.n_tested);
   const lastMonth = META.trends[META.trends.length - 2] || META.trends[META.trends.length - 1];
   const items = [
-    [fmtInt(rot.pool_size), "songs in rotation right now", "#rotationSection"],
-    [`+${rot.n_entered} / −${rot.n_left}`,
-     `swapped in and out in ${rot.window_days} days`, "#enteredList"],
-    [pct(locked), "of songs are day-only or night-only", "#dnSub"],
-    [pct(lastMonth[3]), "of airtime came from 50 songs last month", "#tierRows"],
+    [fmtInt(rot.pool_size), rot.holiday ? "songs on the holiday playlist running right now"
+      : "songs in rotation right now", "#rotationSection"],
+    rot.holiday
+      ? [fmtInt(rot.n_paused), "regular songs on pause since " +
+         dayName(TAKEOVERS[TAKEOVERS.length - 1].from), "#seasonNote"]
+      : [`+${rot.n_entered} / −${rot.n_left}`,
+         `swapped in and out in ${rot.window_days} days` +
+         (rot.skips_holiday ? ", holidays aside" : ""), "#enteredList"],
+    [pct(locked), "of " + (rot.holiday ? "regular " : "") +
+      "songs lean clearly towards day or night", "#dnSub"],
+    [pct(lastMonth[3]), "of airtime came from 50 songs last month" +
+      (lastMonth[5] > 0.5 ? ", when the holiday playlist was on" : ""), "#tierRows"],
   ];
   const rec = META.recurrence;
   if (rec && rec.p1)
     items.splice(2, 0, [`${Math.round(rec.p1 / 60)} hours`,
-      "is the shortest the station will wait before playing a song again, its one hard rule",
+      rot.holiday && META.holiday.regular_floor
+        ? "is the shortest the station will wait before repeating a holiday song, against " +
+          `${floorHours(META.holiday.regular_floor)} on the regular playlist`
+        : "is the shortest the station will wait before playing a song again, its one hard rule",
       "#recurWrap"]);
   const sil = META.silence;
   if (sil && sil.shows) {
@@ -1158,13 +1229,31 @@ const nth = n => n % 10 === 1 && n % 100 !== 11 ? "st"
               : n % 10 === 3 && n % 100 !== 13 ? "rd" : "th";
 
 // ---------- rotation ----------
+// Says which playlist the section is describing, for as long as the answer
+// isn't simply "the last four weeks".
+function renderSeasonNote() {
+  const rot = META.rotation, t = TAKEOVERS[TAKEOVERS.length - 1];
+  const note = $("#seasonNote");
+  note.hidden = !(rot.holiday || rot.skips_holiday);
+  if (note.hidden) return;
+  const last = TAKEOVERS.filter(x => x.returned != null).pop();
+  note.textContent = rot.holiday
+    ? `This is the holiday playlist. On ${dayName(t.from)} holiday music replaced almost ` +
+      `everything else, so the figures below describe what has played since then. The regular ` +
+      `rotation, ${fmtInt(rot.regular_pool)} songs when it stopped, is on pause rather than retired.` +
+      (last ? ` After Christmas ${last.year}, ${pct(last.returned)} of it came back.` : "")
+    : `Holiday music ran from ${dayName(t.from)} to ${dayName(t.to)}. The figures below step ` +
+      `over it and use the last ${rot.base_days} days of regular programming, so songs that were ` +
+      `only on pause don't count as new.`;
+}
 function renderRotation() {
   const rot = META.rotation, dn = rot.daynight;
 
   $("#rotPlayCount").textContent = fmtInt(META.total_plays);
   $("#rotationSub").textContent =
-    `Over the last ${rot.window_days} days the stream played ${fmtInt(rot.window_plays)} songs drawn ` +
+    `The stream has played ${fmtInt(rot.window_plays)} songs ${rot.period}, drawn ` +
     `from ${fmtInt(rot.distinct_songs)} distinct titles. How often each one came round:`;
+  renderSeasonNote();
 
   const rows = $("#tierRows");
   rows.replaceChildren();
@@ -1190,21 +1279,29 @@ function renderRotation() {
   }
   $("#rotationNote").textContent =
     `Nothing here is announced. It is inferred from play counts. A song crossing from ` +
-    `“Occasional” to “Regular” is the station adding it to rotation, and the reverse is it being retired.`;
+    `“Occasional” to “Regular” is the station adding it to rotation, and the reverse is it being retired` +
+    (rot.holiday ? `, except at Christmas, when the whole playlist is swapped at once.` : `.`);
 
   methodology($("#methRotation"), [
     ["What counts as “in rotation”",
-     `A song is in the rotation pool if it was played at least ${rot.min_plays} times in the ` +
-     `trailing ${rot.window_days} days. That's it. No smoothing, no decay, no manual list. ` +
-     `${rot.window_days} days is long enough that a genuinely light-rotation track still ` +
+     `A song is in the rotation pool if it was played at least ${rot.base_min_plays} times in the ` +
+     `trailing ${rot.base_days} days. That's it. No smoothing, no decay, no manual list. ` +
+     `${rot.base_days} days is long enough that a genuinely light-rotation track still ` +
      `clears the bar, and short enough to react when the station changes its mind.`],
+    ["What happens at Christmas",
+     `When at least ${pct(0.6)} of 40 plays in a row are holiday music, the holiday playlist has ` +
+     `taken over. Holiday songs aren't picked by title: they are the ones with nine plays in ten ` +
+     `between mid-November and New Year's Eve. While it runs, everything here is measured from the ` +
+     `takeover, with the thresholds scaled to however many days that is. Once it ends, the window ` +
+     `steps over it. ${seasonHistory()}`],
     ["Where the tier boundaries come from",
      `Tiers are cuts on the same play count, chosen so each one describes a listening ` +
      `experience rather than a statistic: ${rot.tiers.map(t => `${t.label} is ${t.blurb}`).join(", ")}. ` +
      `A track sitting on a boundary will flip between tiers between refreshes.`],
     ["What “just added” and “dropped” mean",
-     `The same ${rot.min_plays}-play test is applied to the previous ${rot.window_days}-day ` +
-     `window and the two pools are compared. Applying it symmetrically matters: a one-sided ` +
+     `The same ${rot.base_min_plays}-play test is applied to the previous ${rot.base_days}-day ` +
+     `window, or during the holidays to last year's holiday playlist, ` +
+     `and the two pools are compared. Applying it symmetrically matters: a one-sided ` +
      `test would count every song whose count merely wobbled across the threshold. ` +
      `“Just added” is not the same as new. A catalogue track returning after a year away ` +
      `enters the pool exactly like a current single does.`],
@@ -1216,9 +1313,16 @@ function renderRotation() {
   ]);
 
   // just added
-  $("#enteredSub").textContent =
-    `${fmtInt(rot.n_entered)} songs have crossed into the pool since the previous window. ` +
-    `The newcomers getting the most airtime:`;
+  $("#changesRow").hidden = !rot.has_previous;
+  if (rot.holiday) {
+    $("#enteredTitle").textContent = "New to the holiday playlist";
+    $("#droppedTitle").textContent = "Not back this year";
+  }
+  $("#enteredSub").textContent = rot.holiday
+    ? `${fmtInt(rot.n_entered)} songs weren't in last year's holiday rotation. The newcomers ` +
+      `getting the most airtime:`
+    : `${fmtInt(rot.n_entered)} songs have crossed into the pool since the previous window. ` +
+      `The newcomers getting the most airtime:`;
   renderRankList($("#enteredList"), rot.entered.slice(0, 12).map(([sid, n]) => ({
     sid, n, t1: SONGS[sid][1], t2: SONGS[sid][0], art: SONGS[sid][2], nLabel: `${n}×` })));
 
@@ -1229,7 +1333,7 @@ function renderRotation() {
     `${pct(dn.baseline)} of all plays land between 11pm and 6am Central. If one playlist ran ` +
     `around the clock, almost every song would sit near that mark. Instead, of the ` +
     `${fmtInt(dn.n_tested)} songs played at least ${dn.min_plays} times in the last ` +
-    `${dn.window_days} days, ${fmtInt(dn.n_night)} skew significantly to the night and ` +
+    `${dn.window_days} days${dn.skips_holiday ? " of regular programming" : ""}, ${fmtInt(dn.n_night)} skew significantly to the night and ` +
     `${fmtInt(dn.n_day)} to the day. Chance alone would produce about ${dn.expected} of each. ` +
     `The overnight pool leans dance, remix and indie. The daytime pool leans country and 80s pop.`;
   const share = r => ({ sid: r[0], n: r[2], t1: SONGS[r[0]][1],
@@ -1239,8 +1343,11 @@ function renderRotation() {
   renderRankList($("#dayList2"), dn.day_top.slice(0, 10).map(r =>
     ({ ...share(r), n: 1 - r[2], nLabel: pct(1 - r[2]) })), { max: 1 });
   $("#dnFoot").textContent =
-    `Percentages are each song's share of plays falling in its column's hours. Songs at 0% ` +
-    `overnight across 20-plus plays aren't a coincidence. They are never scheduled after dark.`;
+    `Percentages are each song's share of plays falling in its column's hours.` +
+    (dn.never_night
+      ? ` ${fmtInt(dn.never_night)} song${dn.never_night === 1 ? "" : "s"} with 20 or more plays ` +
+        `never came up overnight at all, which is hard to put down to chance.` : "") +
+    (rot.holiday ? ` This is the regular playlist as it stood before the holidays.` : "");
 
   methodology($("#methDayNight"), [
     ["Why Central time",
@@ -1274,15 +1381,18 @@ function renderRecurrence() {
   const shortH = m => m < 1440 ? `${Math.round(m / 60)}h` : `${(m / 1440).toFixed(1)}d`;
 
   $("#recurSub").textContent =
-    `Every gap between one play of a song and its next, over the last ${r.window_days} days. ` +
+    `Every gap between one play of a song and its next, ${META.rotation.period}. ` +
     `That is ${fmtInt(r.n_gaps)} of them across ${fmtInt(r.n_songs)} songs. The station's one hard rule ` +
     `is on the left of this chart: almost nothing comes back inside ${shortH(r.p1)}. ` +
-    `Half of all repeats wait ${hrs(r.p50)} or more.`;
+    `Half of all repeats wait ${hrs(r.p50)} or more.` +
+    (META.rotation.holiday && META.holiday.regular_floor
+      ? ` That's the holiday playlist. The regular one waits at least ` +
+        `${floorHours(META.holiday.regular_floor)}.` : "");
 
   // Bar chart over the published bins. Widths are equal rather than
   // proportional to the bin: the bins get wider as the tail thins out, and a
   // true histogram would flatten the very structure this is about.
-  const W = 900, H = 250, left = 46, right = 12, top = 14, bottom = 46;
+  const W = 900, H = 258, left = 46, right = 12, top = 22, bottom = 46;
   const iw = W - left - right, ih = H - top - bottom;
   const bins = r.hist;
   const maxV = Math.max(...bins.map(b => b[2]));
@@ -1331,7 +1441,7 @@ function renderRecurrence() {
   if (floorX != null) {
     svg.append(svgEl("line", { x1: floorX, x2: floorX, y1: top, y2: top + ih,
       stroke: "var(--baseline)", "stroke-width": 1.2, "stroke-dasharray": "4 3" }));
-    svg.append(svgText(floorX + 5, top + 12, `${shortH(r.p1)}: nothing repeats sooner`, "start"));
+    svg.append(svgText(floorX + 5, top - 8, `${shortH(r.p1)}: nothing repeats sooner`, "start"));
   }
   svg.append(svgText(left, H - 8, "time until the same song plays again", "start"));
   $("#recurWrap").replaceChildren(svg);
@@ -1341,13 +1451,13 @@ function renderRecurrence() {
   // the station starts working to a clock, this paragraph changes by itself.
   const clocked = r.cv_steadier / Math.max(1, r.cv_n);
   $("#recurFoot").textContent = r.cv_obs == null ? "" :
-    `Above that floor, though, there is no clock. Give each song the same number of plays ` +
-    `and drop them at random through the window, allowing only the same minimum gap, and ` +
-    `the made-up schedule is about as even as the real one ` +
-    `(${r.cv_null.toFixed(2)} against ${r.cv_obs.toFixed(2)}, where a coin-flip process scores 1.0). ` +
+    `Is there a clock above that floor? Give each song the same number of plays and drop them ` +
+    `at random through the window, allowing only the same minimum gap. The made-up schedule's ` +
+    `unevenness comes out at ${r.cv_null.toFixed(2)} and the real one's at ${r.cv_obs.toFixed(2)}, ` +
+    `where a coin-flip process scores 1.0. ` +
     (clocked > 0.62
       ? `${pct(clocked)} of songs are steadier than their own random twin, which is more than ` +
-        `chance would give, so something clock-like may be creeping in.`
+        `chance would give, so something is spacing them out beyond the minimum gap.`
       : `${pct(clocked)} of songs come out steadier than their own random twin, and chance ` +
         `alone would give about half. So this is a shuffle with a cooling-off period, not a ` +
         `rotation clock. The station picks what to play next, not when to play it again.`);
@@ -1379,15 +1489,15 @@ function renderRecurrence() {
 
   methodology($("#methRecur"), [
     ["What is being measured",
-     `For every song played at least ${r.min_plays} times in the last ${r.window_days} days, ` +
+     `For every song played at least ${r.min_plays} times ${META.rotation.period}, ` +
      `the gap between each play and the next. Not an average wait, but the whole distribution, ` +
      `because an average hides the thing worth seeing. A song played twice a day for a week ` +
      `and then dropped has the same average as one played steadily all month.`],
     ["The floor, and why it is the interesting part",
-     `${pct(1 - r.under_day / r.n_gaps)} of repeats wait longer than a full day, and the bins ` +
-     `below ${shortH(r.p1)} are empty rather than merely thin. A minimum separation is the ` +
-     `one piece of the station's scheduling logic this data pins down directly. It relaxes ` +
-     `in December, when the holiday pool gets small enough that the station has no choice.`],
+     `${META.rotation.holiday ? "" : `${pct(1 - r.under_day / r.n_gaps)} of repeats wait longer than a full day. `}` +
+     `The chart doesn't tail off towards zero, it stops at about ${shortH(r.p1)}. A minimum ` +
+     `separation is the one piece of the station's scheduling logic this data pins down directly. ` +
+     floorHistory()],
     ["The test for a rotation clock",
      `Each song is compared against itself: same play count, same window, but with the plays ` +
      `dropped at random subject to the same minimum gap. The comparison is the coefficient of ` +
@@ -1401,6 +1511,25 @@ function renderRecurrence() {
      `the live-show grid was running, roughly five hours a day carried none, which stretches ` +
      `some gaps for reasons that have nothing to do with the song.`],
   ]);
+}
+
+// The holiday seasons in words, from the log rather than from memory.
+function seasonHistory() {
+  return META.holiday.seasons.map(s => {
+    const t = s.takeover;
+    if (!t) return `In ${s.year} holiday music was only mixed in, at ${pct(s.share)} of plays ` +
+                   `up to Christmas Day.`;
+    return t.ongoing
+      ? `In ${s.year} it took over on ${dayName(t.from)} and is still running.`
+      : `In ${s.year} it ran from ${dayName(t.from)} to ${dayName(t.to)}.`;
+  }).join(" ");
+}
+function floorHistory() {
+  const t = TAKEOVERS.filter(x => x.floor).pop(), reg = META.holiday.regular_floor;
+  if (!t || !reg) return "";
+  return `It relaxes when the holiday playlist takes over: ${fmtInt(t.songs)} holiday songs have ` +
+    `to fill the whole day, so in ${t.year} the minimum fell to about ${floorHours(t.floor)}, ` +
+    `against ${floorHours(reg)} on the regular playlist.`;
 }
 
 // ---------- how much the playlist changed ----------
@@ -1418,24 +1547,16 @@ function initTurnover() {
   });
   renderTurnover();
 }
-// The pool as it stood `endMs` — the same rule build.py uses, so a pool
-// computed here and one computed there always mean the same thing.
-function poolAt(endMs) {
-  const win = META.rotation.window_days * DAY_MS;
-  const min = META.rotation.min_plays;
-  const counts = new Map();
-  // Half-open on the same side build.py's `ts_utc >= cutoff` is, or the
-  // current-pool figure here comes out one short of the one in the card above.
-  for (let i = firstIdxAtOrAfter(endMs - 1 - win); i < N && T[i] < endMs; i++)
-    counts.set(SID[i], (counts.get(SID[i]) || 0) + 1);
-  const pool = new Set();
-  for (const [sid, n] of counts) if (n >= min) pool.add(sid);
+// The pool as it stood at `end`, by the same rule build.py uses.
+function poolAt(end) {
+  const w = rotationWindow(end), min = scaledMin(w.days), pool = new Set();
+  countsIn(w).forEach((n, sid) => { if (n >= min) pool.add(sid); });
   return pool;
 }
 function renderTurnover() {
-  const end = T[N - 1] + 1;
-  const now = poolAt(end);
-  const then = poolAt(end - turnoverBack * DAY_MS);
+  const end = T[N - 1], back = end - turnoverBack * DAY_MS;
+  const now = poolAt(end), then = poolAt(back);
+  const holNow = !!takeoverAt(end), holThen = !!takeoverAt(back);
   let stayed = 0;
   for (const sid of now) if (then.has(sid)) stayed++;
   const entered = now.size - stayed, left = then.size - stayed;
@@ -1443,9 +1564,10 @@ function renderTurnover() {
 
   const label = turnoverBack === 365 ? "a year ago" : `${turnoverBack} days ago`;
   $("#turnoverSub").textContent =
-    `The rotation pool as it stands against the pool ${label}, using the same ` +
-    `${META.rotation.min_plays}-plays-in-${META.rotation.window_days}-days test at ` +
-    `both dates. How often does Walmart actually change its playlist?`;
+    `The rotation pool as it stands against the pool ${label}, using the same test at both ` +
+    `dates: ${META.rotation.base_min_plays} plays in ${META.rotation.base_days} days` +
+    (holNow || holThen ? `, or the equivalent rate on a holiday playlist` : "") +
+    `. How often does Walmart actually change its playlist?`;
 
   const root = $("#turnoverStats");
   root.replaceChildren();
@@ -1471,7 +1593,10 @@ function renderTurnover() {
   $("#turnoverFoot").textContent =
     `${pct(overlap)} of the two pools is shared. The pool itself went from ` +
     `${fmtInt(then.size)} songs to ${fmtInt(now.size)}, ` +
-    (Math.abs(growth) < 0.05
+    (holNow !== holThen
+      ? `but one of them is the holiday playlist and the other is the regular one, so this is ` +
+        `the Christmas switch rather than the station changing its mind.`
+      : Math.abs(growth) < 0.05
       ? `essentially flat, so this is the station swapping tracks, not stocking up.`
       : growth > 0
         ? `which is ${pct(growth)} bigger, so it is both widening the pool and cycling through it.`
@@ -1650,14 +1775,17 @@ function methodology(root, pairs) {
 function renderDropped() {
   const rot = META.rotation;
   $("#droppedSub").textContent =
-    `${fmtInt(rot.n_left)} songs fell below ${rot.min_plays} plays this window after clearing ` +
-    `it last window. Ranked by how hard they were being played on the way out:`;
+    rot.holiday
+      ? `${fmtInt(rot.n_left)} songs from last year's holiday rotation haven't made this year's. ` +
+        `Ranked by how hard they were being played then:`
+      : `${fmtInt(rot.n_left)} songs fell below ${rot.min_plays} plays this window after clearing ` +
+        `it last window. Ranked by how hard they were being played on the way out:`;
 
   const tbl = el("table", "tbl");
   const hr = el("tr");
   for (const [h, cls, title] of [
     ["Song", null, null],
-    ["Was", "num", "Plays per day in the previous window"],
+    ["Was", "num", rot.holiday ? "Plays per day last Christmas" : "Plays per day in the previous window"],
     ["Now", "num", "Plays in the current window"],
     ["Last", "num", "Most recent play"],
     ["Age", "num", "Days between its first and last play in the log"],
@@ -1676,7 +1804,7 @@ function renderDropped() {
     tr.append(t,
       el("td", "num", `${perDay}/day`),
       el("td", "num", nNow ? `${nNow}×` : "—"),
-      el("td", "num", shortDateFmt.format(new Date(last + "T12:00:00"))),
+      el("td", "num", (rot.holiday ? dateFmt : shortDateFmt).format(new Date(last + "T12:00:00"))),
       el("td", "num", `${fmtInt(days)}d`));
     tbl.append(tr);
   }
@@ -1858,11 +1986,15 @@ function initBrowse() {
   $("#browseCount").textContent = `${fmtInt(META.n_songs)} songs by ${fmtInt(META.n_artists)} artists`;
 
   const sf = $("#statusFilters");
-  for (const [key, label] of [["all", "All"], ...STATUSES.map(s => [s[0], s[1]])]) {
+  // "Paused" only exists while the holiday playlist runs and "Just dropped"
+  // only while it doesn't; a chip that can't match anything isn't offered.
+  const present = new Set(SONGS.map((_, sid) => statusOf(sid)));
+  if (!present.has(browseStatus)) browseStatus = "all";
+  for (const [key, label] of [["all", "All"],
+       ...STATUSES.filter(s => present.has(s[0])).map(s => [s[0], s[1]])]) {
     const b = el("button", "chip", label);
     b.dataset.status = key;
-    const help = STATUSES.find(s => s[0] === key);
-    if (help) b.title = help[2];
+    if (key !== "all") b.title = statusNote(key);
     sf.append(b);
   }
   syncChips(sf, "status", browseStatus);
@@ -2038,7 +2170,9 @@ function renderDataSection() {
      `${fmtInt(c.n_outages)} outages totalling ${fmtInt(c.outage_hours)} hours, the longest ` +
      `${fmtInt(c.longest_outage_hours)} hours, are the logger failing, with nothing at all ` +
      `recorded. The other ${fmtInt(c.n_quiet)} stretches, about ${fmtInt(c.quiet_hours)} hours, ` +
-     `are the stream up but not reporting a song.`],
+     `are the stream up but not reporting a song. There are thin days too, when the logger was up ` +
+     `but caught under a quarter of the usual plays: ` +
+     `${andList(META.thin.map(([a, b]) => a === b ? a : `${a} to ${b}`))}.`],
     ["Why the shows only show up for the first two years",
      `The early metadata source named the live shows, which is how ${fmtInt(c.n_shows)} show ` +
      `blocks and ${fmtInt(c.n_promos)} adverts are in the dataset` +
@@ -2058,12 +2192,16 @@ function renderDataSection() {
 
   const tbl = el("table", "tbl");
   const hr = el("tr");
-  hr.append(el("th", null, "From"), el("th", null, "To"), el("th", null, "Days"));
+  hr.append(el("th", null, "From"), el("th", null, "To"), el("th", "num", "Hours"));
   tbl.append(hr);
-  for (const [a, b] of META.gaps) {
-    const days = Math.round((dayKeyOf(b) - dayKeyOf(a))) + 1;
+  const stamp = m => {
+    const d = new Date(m * 60000);
+    return `${dateFmt.format(d)}, ${timeFmt.format(d)}`;
+  };
+  for (const [a, b] of META.outages) {
     const tr = el("tr");
-    tr.append(el("td", null, a), el("td", null, b), el("td", "num", fmtInt(days)));
+    tr.append(el("td", null, stamp(a)), el("td", null, stamp(b)),
+              el("td", "num", fmtInt(Math.round((b - a) / 60))));
     tbl.append(tr);
   }
   $("#outageTable").replaceChildren(tbl);
@@ -2079,7 +2217,7 @@ function renderFooter() {
       ? `Shorter stretches with no music are not logger downtime. Until ${s.changeover} the ` +
         `station ran a fixed daily grid of live shows. `
       : "") +
-    `The weeks before Christmas skew heavily to holiday music.`;
+    `Holiday music can replace the regular playlist before Christmas. ${seasonHistory()}`;
 }
 
 // ---------- routing ----------
@@ -2157,7 +2295,7 @@ function songPage(sid) {
   const st = statusOf(sid);
   const badge = el("p", "badgeline");
   badge.append(el("span", "badge s-" + st, statusLabel(st)),
-               el("span", "badgenote", STATUSES.find(s => s[0] === st)[2]));
+               el("span", "badgenote", statusNote(st)));
   ht.append(badge);
   ht.append(ytButton(sid));
   head.append(ht);
@@ -2293,6 +2431,7 @@ function twoUp(a, b) {
 // Recent-window counts. A total play count says how big a song has been; these
 // say whether it is anything now.
 function windowRow(sid) {
+  const rot = META.rotation, st = statusOf(sid);
   const card = el("div", "card windows");
   card.append(el("h3", "cardtitle", "Lately"));
   const row = el("div", "statrow flat");
@@ -2300,8 +2439,13 @@ function windowRow(sid) {
     [fmtInt(S_N7[sid]), "last 7 days"],
     [fmtInt(S_N30[sid]), "last 30 days"],
     [fmtInt(S_N90[sid]), "last 90 days"],
-    [fmtInt(S_NWIN[sid]), `this ${META.rotation.window_days}-day window`],
-    [fmtInt(S_NPREV[sid]), "the window before"],
+    ...(rot.holiday
+      ? [[fmtInt(S_NWIN[sid]), "on this year's holiday playlist"],
+         IS_HOLIDAY.has(sid)
+           ? [fmtInt(S_NPREV[sid]), "on last year's"]
+           : [fmtInt(S_NREG[sid]), `in the ${rot.base_days} days before it`]]
+      : [[fmtInt(S_NWIN[sid]), `this ${rot.base_days}-day window`],
+         [fmtInt(S_NPREV[sid]), "the window before"]]),
   ]) {
     const d = el("div");
     d.append(el("div", "v", v), el("div", "l", l));
@@ -2309,7 +2453,12 @@ function windowRow(sid) {
   }
   card.append(row);
   const delta = S_NWIN[sid] - S_NPREV[sid];
-  card.append(el("p", "sub", delta === 0
+  card.append(el("p", "sub",
+    st === "paused" ? `On pause since ${dayName(TAKEOVERS[TAKEOVERS.length - 1].from)}, when the ` +
+                      `holiday playlist took over.`
+    : st === "seasonal" ? "Holiday music, so it normally only plays around Christmas."
+    : rot.holiday ? "The holiday playlist is running, so only holiday music is in rotation."
+    : delta === 0
     ? "Holding steady against the previous window."
     : `${delta > 0 ? "Up" : "Down"} ${fmtInt(Math.abs(delta))} plays against the previous window.`));
   return card;

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Recently played at Walmart</title>
-<meta name="description" content="(Almost) every song played on the in-store Walmart Radio stream, logged minute-by-minute since May 2024, and what two years of it reveals about how the station is programmed.">
+<meta name="description" content="(Almost) every song played on the in-store Walmart Radio stream, logged minute-by-minute since May 2024, and what it reveals about how the station is programmed.">
 <link rel="canonical" href="https://scubdon.github.io/wmradio/">
 
 <!-- Link previews. Every dial on the page lives in the query string, so a link
@@ -15,7 +15,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Recently played at Walmart">
 <meta property="og:title" content="Recently played at Walmart">
-<meta property="og:description" content="(Almost) every song the in-store Walmart Radio stream has played since May 2024, logged minute by minute — and what two years of it reveals about how the station is programmed.">
+<meta property="og:description" content="(Almost) every song the in-store Walmart Radio stream has played since May 2024, logged minute by minute — and what it reveals about how the station is programmed.">
 <meta property="og:url" content="https://scubdon.github.io/wmradio/">
 <meta property="og:image" content="https://scubdon.github.io/wmradio/assets/cover-large.jpg">
 <meta property="og:image:width" content="1024">
@@ -66,7 +66,7 @@
   </header>
 
   <section id="findingsSection" aria-label="What the log shows">
-    <h2 class="findings-h">What two years of listening shows</h2>
+    <h2 class="findings-h">What the log shows</h2>
     <div class="findings" id="findings"></div>
   </section>
 
@@ -162,7 +162,7 @@
 
   <section id="recordsSection">
     <h2>Records &amp; oddities</h2>
-    <p class="sub">The extremes a two-year log turns up. Every one of these is
+    <p class="sub">The extremes a log this long turns up. Every one of these is
        recomputed from scratch on each refresh, so they do change.</p>
     <div class="records" id="recordsList"></div>
   </section>
@@ -171,6 +171,7 @@
     <h2>The playlist, reverse-engineered</h2>
     <p class="sub">Nobody publishes what's in rotation, so this works it out from the log alone.
        No show names, no schedule, just the clock and <span id="rotPlayCount"></span> plays.</p>
+    <p class="seasonnote" id="seasonNote" hidden></p>
 
     <div class="card">
       <h3 class="cardtitle">What's in rotation right now</h3>
@@ -211,14 +212,14 @@
       <p class="sub" id="turnoverFoot"></p>
     </div>
 
-    <div class="cols2" style="margin-top:16px">
+    <div class="cols2" id="changesRow" style="margin-top:16px">
       <div class="card">
-        <h3 class="cardtitle">Just added</h3>
+        <h3 class="cardtitle" id="enteredTitle">Just added</h3>
         <p class="sub" id="enteredSub"></p>
         <div class="ranklist" id="enteredList"></div>
       </div>
       <div class="card">
-        <h3 class="cardtitle">Dropped from rotation</h3>
+        <h3 class="cardtitle" id="droppedTitle">Dropped from rotation</h3>
         <p class="sub" id="droppedSub"></p>
         <div class="droptable" id="droppedList"></div>
       </div>

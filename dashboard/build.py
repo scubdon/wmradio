@@ -60,6 +60,9 @@ ROTATION_MIN_PLAYS = 3
 # more.
 OUTAGE_MIN_MINUTES = 6 * 60
 
+# Days after an outage before a "first heard on" date can be believed.
+INTAKE_SETTLE_DAYS = 7
+
 # Gaps long enough to be worth reporting, but short enough to be the show grid
 # rather than the logger.
 QUIET_MIN_MINUTES = 45
@@ -92,9 +95,21 @@ SHOWS = [
 ]
 
 # "Seasonal" is derived, not keyword-matched: a song whose plays cluster in the
-# run-up to Christmas. Nov 15 – Dec 31 is the window the log's December spike
-# actually occupies.
+# run-up to Christmas. This window only decides which *songs* are holiday music,
+# and is deliberately loose; when the holiday playlist starts and stops is read
+# off the log by find_takeovers().
 SEASON_START = (11, 15)
+HOLIDAY_MIN_PLAYS = 20
+HOLIDAY_SHARE = 0.9
+
+# A takeover is a stretch where holiday music has replaced the playlist rather
+# than been mixed into it. Judged on runs of consecutive plays (40 is about two
+# hours), so one stray track — the Bangles' "Hazy Shade Of Winter" turns up all
+# through November — can't start the season, and neither can a year like 2024,
+# when holiday songs were only about one play in five.
+TAKEOVER_RUN = 40
+TAKEOVER_SHARE = 0.6
+TAKEOVER_MERGE_MINUTES = 7 * 1440
 
 # Night is defined on the station's own clock (Central — Walmart's HQ timezone
 # and the timezone its published schedule used), not the viewer's.
@@ -111,7 +126,8 @@ RECUR_CV_MIN_PLAYS = 8    # and before the spacing test is worth running
 # Bands on the median interval. Deliberately phrased as a listener would
 # experience them, like TIERS, rather than as bucket edges.
 RECUR_BANDS = [
-    (0, 28, "About once a day", "you would hear it on most shifts"),
+    (0, 12, "Several times a day", "you could hear it twice in one shift"),
+    (12, 28, "About once a day", "you would hear it on most shifts"),
     (28, 56, "Every day or two", "familiar, but not every visit"),
     (56, 120, "A couple of times a week", "you would have to be in a lot"),
     (120, 10**9, "Weekly at most", "the deep end of the pool"),
@@ -138,32 +154,178 @@ TIERS = [
 
 
 def ct_hour(ts_utc: datetime) -> int:
-    return ts_utc.replace(tzinfo=timezone.utc).astimezone(CT).hour
+    """Central hour of a UTC-aware timestamp."""
+    return ts_utc.astimezone(CT).hour
 
 
-def epoch_min(ts_utc: datetime) -> int:
-    """Naive-UTC timestamp to epoch minute, the unit the play sequence uses."""
-    return int(ts_utc.replace(tzinfo=timezone.utc).timestamp()) // 60
+def ct_date(minute):
+    return datetime.fromtimestamp(minute * 60, timezone.utc).astimezone(CT).date()
 
 
-def build_rotation(cur_rows, prev_counts, skew_rows, spans):
+def long_date(d):
+    return f"{d.strftime('%B')} {d.day}"
+
+
+# --- the holiday playlist ----------------------------------------------------
+# For about four weeks a year the station runs a different playlist. Everything
+# that says "right now" or "compared with last month" has to know about that, or
+# it reports the regular catalogue as retired in December and as new in January.
+# So the log is treated as two interleaved timelines: holiday takeovers, and
+# regular time, which steps over them. app.js mirrors these four functions.
+
+def find_takeovers(seq, holiday):
     """
-    cur_rows:    (ts_utc, song_id) inside the 28-day rotation window
-    prev_counts: {song_id: plays} for the preceding 28-day window
+    Stretches where holiday music replaced the playlist, as inclusive
+    (first_minute, last_minute) spans, and whether the last one is still going.
+    """
+    need = TAKEOVER_RUN * TAKEOVER_SHARE
+    spans, hits, active = [], 0, False
+    for i, (m, sid) in enumerate(seq):
+        hits += sid in holiday
+        if i >= TAKEOVER_RUN:
+            hits -= seq[i - TAKEOVER_RUN][1] in holiday
+        active = i >= TAKEOVER_RUN - 1 and hits >= need
+        if not active:
+            continue
+        run = [t for t, x in seq[i - TAKEOVER_RUN + 1:i + 1] if x in holiday]
+        if spans and run[0] - spans[-1][1] <= TAKEOVER_MERGE_MINUTES:
+            spans[-1][1] = run[-1]
+        else:
+            spans.append([run[0], run[-1]])
+    if active:
+        spans[-1][1] = seq[-1][0]
+    return [tuple(x) for x in spans], active
+
+
+def in_takeover(takeovers, m):
+    return next(((a, b) for a, b in takeovers if a <= m <= b), None)
+
+
+def regular_start(takeovers, end, days):
+    """The minute `days` of regular time before `end`, stepping over takeovers."""
+    start = end - days * 1440
+    for a, b in reversed(takeovers):
+        if a >= end:
+            continue
+        if b <= start:
+            break
+        start -= b - a
+    return start
+
+
+def scaled(n, days):
+    """A 28-day play threshold, scaled to a shorter window but never below one."""
+    return max(1, int(n * days / ROTATION_WINDOW_DAYS + 0.5))
+
+
+def rotation_window(takeovers, end):
+    """
+    What "in rotation at `end`" is measured over: the last 28 regular days, or,
+    during a takeover, the takeover so far (28 days at most).
+    """
+    t = in_takeover(takeovers, end)
+    if t:
+        start = max(t[0], end - ROTATION_WINDOW_DAYS * 1440)
+        return {"from": start, "to": end, "holiday": True,
+                "days": max(1, (end - start) / 1440)}
+    return {"from": regular_start(takeovers, end, ROTATION_WINDOW_DAYS), "to": end,
+            "holiday": False, "days": ROTATION_WINDOW_DAYS}
+
+
+def rows_in(seq, takeovers, w):
+    """The (minute, song_id) plays a window covers. Both ends inclusive."""
+    lo = bisect_left(seq, (w["from"], -1))
+    hi = bisect_left(seq, (w["to"] + 1, -1))
+    rows = seq[lo:hi]
+    return rows if w["holiday"] else [r for r in rows if not in_takeover(takeovers, r[0])]
+
+
+def pool_of(rows, days):
+    need = scaled(ROTATION_MIN_PLAYS, days)
+    return {sid: n for sid, n in Counter(sid for _, sid in rows).items() if n >= need}
+
+
+def squeeze(rows, takeovers):
+    """
+    Regular plays with the takeovers cut out of the clock, so a song that rested
+    through the holidays isn't credited with a four-week wait between plays.
+    """
+    return [(m - sum(b - a for a, b in takeovers if b < m), sid) for m, sid in rows]
+
+
+def build_holiday(con, seq, takeovers, active, holiday):
+    """One entry per December in the log, whether or not holiday music took over."""
+    by_year = {ct_date(a).year: (a, b) for a, b in takeovers}
+    seasons = []
+    for year, share in con.execute("""
+        SELECT year(date_local), avg((h.song IS NOT NULL)::INT)
+        FROM plays LEFT JOIN holiday_songs h USING (artist, song)
+        WHERE month(date_local) = 12 AND day(date_local) <= 25
+        GROUP BY 1 HAVING count(*) >= 500 ORDER BY 1
+    """).fetchall():
+        # Too little to call a season: holiday songs can't be told apart from
+        # new singles until the log has a January to compare them with.
+        if share < 0.05:
+            continue
+        seasons.append({"year": year, "share": round(share, 3), "takeover": None})
+    for year in sorted(set(by_year) - {s["year"] for s in seasons}):
+        seasons.append({"year": year, "share": None, "takeover": None})
+    for s in seasons:
+        if s["year"] not in by_year:
+            continue
+        a, b = by_year[s["year"]]
+        ongoing = active and (a, b) == takeovers[-1]
+        rows = rows_in(seq, takeovers, {"from": a, "to": b, "holiday": True})
+        rec = build_recurrence(rows)
+        before = pool_of(rows_in(seq, takeovers, {
+            "from": regular_start(takeovers, a, ROTATION_WINDOW_DAYS), "to": a - 1,
+            "holiday": False}), ROTATION_WINDOW_DAYS)
+        # How much of the regular rotation came back, once there are four
+        # regular weeks after the takeover to judge it on.
+        after_end = b + ROTATION_WINDOW_DAYS * 1440
+        returned = None
+        if before and not ongoing and seq[-1][0] >= after_end:
+            after = pool_of(rows_in(seq, takeovers, {
+                "from": b + 1, "to": after_end, "holiday": False}), ROTATION_WINDOW_DAYS)
+            returned = round(len(before.keys() & after.keys()) / len(before), 3)
+        s["takeover"] = {
+            "from_min": a, "to_min": b, "ongoing": ongoing,
+            "from": ct_date(a).isoformat(),
+            # It hands back shortly after midnight; the last day it ran is the
+            # one before, not the half hour it spilled into.
+            "to": ct_date(b - 6 * 60).isoformat() if not ongoing else None,
+            "plays": sum(sid in holiday for _, sid in rows),
+            "songs": len({sid for _, sid in rows if sid in holiday}),
+            "floor": rec and rec["p1"],
+            "returned": returned,
+        }
+    return {"active": active, "songs": sorted(holiday), "seasons": seasons}
+
+
+def build_rotation(cur_rows, prev_counts, skew_rows, spans, days, prev_days):
+    """
+    cur_rows:    (ts_utc, song_id) inside the rotation window
+    prev_counts: {song_id: plays} for the window before it
     skew_rows:   (ts_utc, song_id) over the 56-day day/night test window
     spans:       {song_id: (first_ts, last_ts)} over the whole log
+    days:        length of the rotation window; 28 outside the holidays
+    prev_days:   length of the window before it
 
     No show/segment mapping: the published schedule can't be verified against
     the log (music runs straight through the blocks it says are talk), so
     everything here is derived from the clock alone.
     """
+    min_plays = scaled(ROTATION_MIN_PLAYS, days)
     counts = Counter(sid for _, sid in cur_rows)
     window_total = sum(counts.values())
-    pool = {sid: n for sid, n in counts.items() if n >= ROTATION_MIN_PLAYS}
+    pool = {sid: n for sid, n in counts.items() if n >= min_plays}
 
+    # The tiers describe a rate ("at least once a day"), so the cuts shrink with
+    # the window. Early in a takeover the low ones collapse into each other.
+    cuts = [(label, scaled(floor, days), blurb) for label, floor, blurb in TIERS]
     tiers = []
-    for label, floor, blurb in TIERS:
-        higher = [f for _, f, _ in TIERS if f > floor]
+    for label, floor, blurb in cuts:
+        higher = [f for _, f, _ in cuts[:len(tiers)]]
         ceil = min(higher) if higher else 10**9
         members = sorted(((sid, n) for sid, n in counts.items() if floor <= n < ceil),
                          key=lambda x: -x[1])
@@ -175,7 +337,7 @@ def build_rotation(cur_rows, prev_counts, skew_rows, spans):
         })
 
     # "In rotation" means the same thing on both sides of the comparison:
-    # at least ROTATION_MIN_PLAYS in the window.
+    # at least ROTATION_MIN_PLAYS per 28 days.
     cur_ids = set(pool)
     prev_ids = set(prev_counts)
     entered = sorted(((sid, counts[sid]) for sid in cur_ids - prev_ids),
@@ -193,7 +355,7 @@ def build_rotation(cur_rows, prev_counts, skew_rows, spans):
         first, last = spans[sid]
         dropped.append([
             sid, n_prev,
-            round(n_prev / ROTATION_WINDOW_DAYS, 2),
+            round(n_prev / prev_days, 2),
             counts.get(sid, 0),
             last.date().isoformat(),
             max(1, (last - first).days),
@@ -236,6 +398,8 @@ def build_rotation(cur_rows, prev_counts, skew_rows, spans):
         "n_tested": len(tested),
         "n_night": n_night,
         "n_day": n_day,
+        # Never once overnight, on enough plays that luck is a poor explanation.
+        "never_night": sum(1 for _, n, share, _ in tested if n >= 20 and share == 0),
         "expected": round(0.0228 * len(tested)),
         "z_sd": round(z_sd, 2),
         "night_top": [[sid, n, round(s, 2)] for sid, n, s, _ in by_night[:20]],
@@ -243,8 +407,11 @@ def build_rotation(cur_rows, prev_counts, skew_rows, spans):
     }
 
     return {
-        "window_days": ROTATION_WINDOW_DAYS,
-        "min_plays": ROTATION_MIN_PLAYS,
+        "window_days": round(days),
+        "min_plays": min_plays,
+        # The unscaled rule, for the client to apply at other dates.
+        "base_days": ROTATION_WINDOW_DAYS,
+        "base_min_plays": ROTATION_MIN_PLAYS,
         "window_plays": window_total,
         "pool_size": len(pool),
         "distinct_songs": len(counts),
@@ -258,7 +425,7 @@ def build_rotation(cur_rows, prev_counts, skew_rows, spans):
     }
 
 
-def build_recurrence(seq):
+def build_recurrence(seq, days=ROTATION_WINDOW_DAYS):
     """
     How long the station waits before coming back to a song.
 
@@ -267,8 +434,9 @@ def build_recurrence(seq):
     reaches: does the station work to a rotation clock, or draw from a weighted
     pool? The log says the second, with one hard rule on top.
 
-    **The rule is a floor.** Almost nothing repeats inside a day. Look at the
-    histogram and there is a wall: the bins below it are empty, not thin.
+    **The rule is a floor.** Outside the holidays almost nothing repeats inside
+    about sixteen hours; on the much smaller holiday playlist it is about four.
+    Look at the histogram and there is a wall: the bins below it are empty, not thin.
 
     **Above the floor there is no clock.** Each song is matched against its own
     null — same play count, same window, times drawn at random subject to the
@@ -354,7 +522,7 @@ def build_recurrence(seq):
         steadier += o < s
 
     return {
-        "window_days": ROTATION_WINDOW_DAYS,
+        "window_days": round(days),
         "min_plays": RECUR_MIN_PLAYS,
         "cv_min_plays": RECUR_CV_MIN_PLAYS,
         "n_songs": len(gaps_of),
@@ -380,6 +548,28 @@ def outage_spans(plays_min):
     """
     return [(a, b) for a, b in zip(plays_min, plays_min[1:])
             if b - a >= OUTAGE_MIN_MINUTES]
+
+
+def thin_spans(con):
+    """
+    Runs of days on which the logger was up but catching next to nothing: under a
+    quarter of a typical day's plays. They are neither blank days nor, for the
+    most part, outages, so nothing else on the page would own up to them.
+    """
+    days = [date.fromisoformat(d) for (d,) in con.execute("""
+        WITH d AS (SELECT date_local dt, count(*) n FROM plays GROUP BY 1)
+        SELECT dt::VARCHAR FROM d
+        WHERE n < 0.25 * (SELECT median(n) FROM d)
+          AND dt > (SELECT min(dt) FROM d) AND dt < (SELECT max(dt) FROM d)
+        ORDER BY 1
+    """).fetchall()]
+    runs = []
+    for d in days:
+        if runs and d - runs[-1][1] == timedelta(days=1):
+            runs[-1][1] = d
+        else:
+            runs.append([d, d])
+    return [[a.isoformat(), b.isoformat()] for a, b in runs]
 
 
 def build_coverage(plays_min, events, down, first_day, last_day, n_gap_days):
@@ -447,7 +637,11 @@ def write_data_readme(meta):
     against. Generated every build so the figures cannot drift from the data.
     """
     c, sil = meta["coverage"], meta["silence"]
-    gaps = "\n".join(f"  {a}  to  {b}" for a, b in meta["gaps"]) or "  (none)"
+    stamp = lambda m: datetime.fromtimestamp(m * 60, timezone.utc).strftime("%Y-%m-%d %H:%M")
+    gaps = "\n".join(f"  {stamp(a)}  to  {stamp(b)}   {round((b - a) / 60):>4} h"
+                     for a, b in meta["outages"]) or "  (none)"
+    thin = "\n".join(f"  {a}  to  {b}" for a, b in meta["thin"]) or "  (none)"
+    holiday = holiday_note(meta["holiday"])
     grid = (f"""
 Until {sil['changeover']} the station ran three live talk shows on fixed daily
 slots, about {sil['before']['silent_hours_per_day']} hours out of every 24, always the same
@@ -519,12 +713,17 @@ two different loggers.
 
 Logger outages
 --------------
-Whole days with no plays at all. Partial-day outages exist too and are not
-listed here. If precision matters, read gaps of six hours or more off the play
-sequence itself.
+Every stretch of six hours or more with nothing recorded, in UTC.
 
 {gaps}
 
+Thin days
+---------
+The logger was up but caught under a quarter of a typical day's plays. Treat
+these as missing too.
+
+{thin}
+{holiday}
 Provenance and reuse
 --------------------
 An independent, non-commercial record of a public broadcast. Not affiliated
@@ -535,6 +734,27 @@ use it for whatever you like. A link back is appreciated.
   Source      https://github.com/scubdon/wmradio
   Corrections https://github.com/scubdon/wmradio/issues
 """)
+
+
+def holiday_note(h):
+    lines = []
+    for s in h["seasons"]:
+        t = s["takeover"]
+        if t:
+            lines.append(f"  {s['year']}  replaced the regular playlist "
+                         + (f"from {t['from']} to {t['to']}" if t["to"]
+                            else f"on {t['from']}, and still running"))
+        else:
+            lines.append(f"  {s['year']}  mixed in, {pct_str(s['share'])} of plays from 1 to 25 December")
+    if not lines:
+        return ""
+    return """
+Holiday music
+-------------
+Around Christmas the station can run a different playlist altogether. Play
+counts and repeat intervals from those weeks don't describe the rest of the year.
+
+""" + "\n".join(lines) + "\n"
 
 
 def pct_str(f):
@@ -734,7 +954,7 @@ def build_silence(con, down):
     }
 
 
-def build_records(con, seq, songs, songs_index, pool_ids, down, recur):
+def build_records(con, seq, songs, songs_index, pool_ids, down, recur, holiday, period):
     """
     Records & oddities — the "how is that even possible" facts a 224k-play log
     contains and a chart doesn't show. Everything here is one query or one pass;
@@ -742,6 +962,8 @@ def build_records(con, seq, songs, songs_index, pool_ids, down, recur):
 
     seq:  (epoch_minute, song_id) ascending
     down: [(start_min, end_min)] stretches the logger was not listening
+    holiday: build_holiday()'s output
+    period:  the rotation window in words, e.g. "over the last 28 days"
 
     Every query here picks a single winning row, and ties for the top spot are
     normal rather than exotic — hundreds of songs sit at exactly one play. So
@@ -791,22 +1013,16 @@ def build_records(con, seq, songs, songs_index, pool_ids, down, recur):
                    f"{d[0]} · {d[3]} different songs, on {d[1]}", artist=d[0]))
 
     # --- seasonality, derived rather than keyword-matched -----------------
-    mo, day = SEASON_START
-    season = con.execute(f"""
-        WITH s AS (
-            SELECT artist, song, count(*) n,
-                   sum(CASE WHEN month(date_local) = 12
-                              OR (month(date_local) = {mo} AND day(date_local) >= {day})
-                            THEN 1 ELSE 0 END) x
-            FROM plays GROUP BY 1,2 HAVING count(*) >= 20)
-        SELECT artist, song, n, x::DOUBLE / n FROM s
-        ORDER BY 4 DESC, n DESC, artist, song LIMIT 1
+    season = con.execute("""
+        SELECT artist, song, n, x FROM holiday_songs
+        ORDER BY x::DOUBLE / n DESC, n DESC, artist, song LIMIT 1
     """).fetchone()
     if season:
+        artist, song, n, x = season
         out.append(rec("seasonal", "Most relentlessly seasonal song",
-                       f"{round(season[3] * 100)}% in December",
-                       f"{season[1]} by {season[0]}, {season[2]:,} plays, almost all of "
-                       f"them after mid-November", sid=sid_of(season[0], season[1])))
+                       f"{round(x / n * 100)}% festive",
+                       f"{song} by {artist}, {x:,} of its {n:,} plays between "
+                       f"mid-November and New Year's Eve", sid=sid_of(artist, song)))
 
     # --- gap-based records, one pass over the per-song play times ---------
     by_song = {}
@@ -914,7 +1130,8 @@ def build_records(con, seq, songs, songs_index, pool_ids, down, recur):
         # happened to yield first; sort the name in as a tiebreaker instead.
         name, k = min(pool_artists.items(), key=lambda kv: (-kv[1], kv[0]))
         out.append(rec("pool_artist", "Most songs in rotation right now", f"{k} songs",
-                       f"{name}, of the {len(pool_ids):,} titles currently in rotation",
+                       f"{name}, of the {len(pool_ids):,} titles currently in rotation"
+                       + (" on the holiday playlist" if holiday["active"] else ""),
                        artist=name))
 
     # --- longest stretch with nothing repeated ----------------------------
@@ -985,15 +1202,27 @@ def build_records(con, seq, songs, songs_index, pool_ids, down, recur):
                        f"that day, against {round(d[3], 1)} on a typical one"))
 
     # First heard *since* the opening weeks, which are all debuts by definition.
-    d = con.execute("""
+    # A day just after the logger was down doesn't count either: it inherits
+    # every debut that happened while nobody was listening. The log's original
+    # "record", 2024-12-07, was exactly that.
+    blind = set()
+    for a, b in down:
+        d0 = datetime.fromtimestamp(a * 60, timezone.utc).date()
+        d1 = datetime.fromtimestamp(b * 60, timezone.utc).date()
+        for k in range((d1 - d0).days + INTAKE_SETTLE_DAYS + 1):
+            blind.add((d0 + timedelta(days=k)).isoformat())
+    d = next((r for r in con.execute("""
         WITH f AS (SELECT artist, song, min(date_local) d FROM plays GROUP BY 1, 2)
         SELECT d::VARCHAR, count(*) k FROM f
         WHERE d > (SELECT min(date_local) + 60 FROM plays)
-        GROUP BY 1 ORDER BY k DESC, 1 LIMIT 1
-    """).fetchone()
+        GROUP BY 1 ORDER BY k DESC, 1
+    """).fetchall() if r[0] not in blind), None)
+    takeovers = [s["takeover"] for s in holiday["seasons"] if s["takeover"]]
     if d:
         out.append(rec("intake", "Most new songs added in one day", f"{d[1]} songs",
-                       f"all heard for the first time on {d[0]}"))
+                       f"all heard for the first time on {d[0]}"
+                       + (", the day holiday music took over"
+                          if any(t["from"] == d[0] for t in takeovers) else "")))
 
     # --- the long tail ----------------------------------------------------
     # One row, picked once: several one-play songs routinely share the same
@@ -1034,30 +1263,18 @@ def build_records(con, seq, songs, songs_index, pool_ids, down, recur):
                        f"{h}:00 and {h + 1}:00 Central", sid=sid_of(artist, song)))
 
     # --- when the holiday takeover starts ---------------------------------
-    mo, day = SEASON_START
-    xmas = con.execute(f"""
-        WITH s AS (
-            SELECT artist, song, count(*) n,
-                   sum(CASE WHEN month(date_local) = 12
-                              OR (month(date_local) = {mo} AND day(date_local) >= {day})
-                            THEN 1 ELSE 0 END) x
-            FROM plays GROUP BY 1, 2 HAVING count(*) >= 20),
-        holiday AS (SELECT artist, song FROM s WHERE x::DOUBLE / n >= 0.9),
-        seasons AS (
-            SELECT year(date_local) y, min(date_local) d, count(*) n
-            FROM plays JOIN holiday USING (artist, song)
-            WHERE month(date_local) >= 9 GROUP BY 1)
-        SELECT d::VARCHAR, y, n, (SELECT count(*) FROM holiday)
-        FROM seasons ORDER BY y DESC LIMIT 1
-    """).fetchone()
-    if xmas:
-        first, year, n, k = xmas
-        d0 = date.fromisoformat(first)
-        out.append(rec("xmas", "When Christmas starts at Walmart",
-                       f"{d0.strftime('%B')} {d0.day}",
-                       f"the first of {k} holiday-only songs to surface in {year}, "
-                       f"{(date(year, 12, 25) - d0).days} days out. "
-                       f"{n:,} holiday plays followed before the year was over."))
+    if takeovers:
+        t = takeovers[-1]
+        d0 = date.fromisoformat(t["from"])
+        earlier = [date.fromisoformat(x["from"]) for x in takeovers[:-1]]
+        out.append(rec("xmas", "When Christmas starts at Walmart", long_date(d0),
+                       f"the day holiday music took over the playlist in {d0.year}, "
+                       f"{(date(d0.year, 12, 25) - d0).days} days before Christmas. "
+                       f"{t['songs']} holiday songs and {t['plays']:,} plays "
+                       + ("so far." if t["ongoing"] else
+                          f"later, it ended on {long_date(date.fromisoformat(t['to']))}.")
+                       + (f" In {earlier[-1].year} it started on {long_date(earlier[-1])}."
+                          if earlier else "")))
 
     # --- the song that keeps the best time ---------------------------------
     # Straight out of the recurrence analysis: of everything in rotation, the
@@ -1073,8 +1290,8 @@ def build_records(con, seq, songs, songs_index, pool_ids, down, recur):
             hrs = lambda m: f"{m / 60:.1f}h"
             out.append(rec("metronome", "The song that keeps the best time",
                            f"every {hrs(med)}",
-                           f"{songs[sid][1]} by {songs[sid][0]}, {n} plays in the last "
-                           f"{ROTATION_WINDOW_DAYS} days and half of its waits between "
+                           f"{songs[sid][1]} by {songs[sid][0]}, {n} plays "
+                           f"{period}, with half of its waits between "
                            f"{hrs(q1)} and {hrs(q3)}", sid=sid))
 
     return out
@@ -1142,38 +1359,98 @@ def main():
         SELECT min(d)::VARCHAR, max(d)::VARCHAR FROM grp GROUP BY g ORDER BY 1
     """).fetchall()
 
-    # --- rotation inference over the trailing window ---
-    max_ts = con.execute("SELECT max(ts_utc) FROM plays").fetchone()[0]
-    cutoff = max_ts - timedelta(days=ROTATION_WINDOW_DAYS)
-    prev_cutoff = max_ts - timedelta(days=2 * ROTATION_WINDOW_DAYS)
-    skew_cutoff = max_ts - timedelta(days=SKEW_WINDOW_DAYS)
+    # --- which songs are holiday music, and when they took over -----------
+    mo, day = SEASON_START
+    con.execute(f"""
+        CREATE TEMP TABLE holiday_songs AS
+        WITH s AS (
+            SELECT artist, song, count(*) n,
+                   count(*) FILTER (festive) x,
+                   count(DISTINCT year(date_local)) FILTER (festive) seasons,
+                   max(date_local) FILTER (festive) last
+            FROM (SELECT *, month(date_local) = 12
+                            OR (month(date_local) = {mo} AND day(date_local) >= {day}) festive
+                  FROM plays)
+            GROUP BY 1, 2)
+        -- "proven": it has come back for a second season, or it has had a whole
+        -- January to turn up in and didn't.
+        SELECT artist, song, n, x,
+               seasons > 1 OR (SELECT max(date_local) FROM plays)
+                              > make_date(year(last) + 1, 1, 31) AS proven
+        FROM s
+        WHERE n >= {HOLIDAY_MIN_PLAYS} AND x::DOUBLE / n >= {HOLIDAY_SHARE}
+    """)
+    proven = {songs_index[(a, s)]: p for a, s, p in con.execute(
+        "SELECT artist, song, proven FROM holiday_songs").fetchall()}
+    # Sorted by minute, then by the order the plays arrived in: everything that
+    # subtracts consecutive plays depends on it.
+    seq = [(int(m), sid) for (m, _, _), sid in zip(plays, sids)]
+    takeovers, active = find_takeovers(seq, set(proven))
+    # A single that debuts in late November looks exactly like holiday music
+    # until January. Unproven songs only count if they live inside a takeover.
+    inside = Counter(sid for m, sid in seq
+                     if not proven.get(sid, True) and in_takeover(takeovers, m))
+    holiday_ids = {sid for sid, p in proven.items()
+                   if p or inside[sid] >= HOLIDAY_SHARE * songs[sid][3]}
+    con.executemany("DELETE FROM holiday_songs WHERE artist = ? AND song = ?",
+                    [songs[sid][:2] for sid in proven.keys() - holiday_ids] or [("", "")])
+    holiday = build_holiday(con, seq, takeovers, active, holiday_ids)
 
-    # ORDER BY is load-bearing: build_recurrence subtracts consecutive plays of
-    # the same song, so unsorted rows give it negative intervals. Physical row
-    # order tracked the clock closely enough to hide that until a bulk ingest
-    # landed a backlog out of order, and then two in five gaps came out below
-    # zero. SQL promises no order without asking for one.
-    rot_rows = con.execute(
-        "SELECT ts_utc, artist, song FROM plays WHERE ts_utc >= ? ORDER BY ts_utc",
-        [cutoff],
-    ).fetchall()
-    prev_rows = con.execute(
-        "SELECT artist, song, count(*) FROM plays WHERE ts_utc >= ? AND ts_utc < ? "
-        "GROUP BY 1, 2 HAVING count(*) >= ?",
-        [prev_cutoff, cutoff, ROTATION_MIN_PLAYS],
-    ).fetchall()
-    skew_rows = con.execute(
-        "SELECT ts_utc, artist, song FROM plays WHERE ts_utc >= ?", [skew_cutoff]
-    ).fetchall()
+    # --- rotation inference -----------------------------------------------
+    # "Right now" is the holiday playlist during a takeover, and the last 28
+    # days of regular programming the rest of the time. "Before" is last year's
+    # holiday playlist, or the 28 regular days before those.
+    now = rotation_window(takeovers, seq[-1][0])
+    cur = rows_in(seq, takeovers, now)
+    if active:
+        before = None
+        if len(takeovers) > 1:
+            a, b = takeovers[-2]
+            a = max(a, b - ROTATION_WINDOW_DAYS * 1440)
+            before = {"from": a, "to": b, "holiday": True, "days": max(1, (b - a) / 1440)}
+        regular_end = takeovers[-1][0] - 1
+        period = f"since holiday music took over on {long_date(ct_date(takeovers[-1][0]))}"
+    else:
+        before = {"from": regular_start(takeovers, now["from"], ROTATION_WINDOW_DAYS),
+                  "to": now["from"] - 1, "holiday": False, "days": ROTATION_WINDOW_DAYS}
+        regular_end = now["to"]
+        period = f"over the last {ROTATION_WINDOW_DAYS} days"
+    skips = not active and now["to"] - now["from"] > ROTATION_WINDOW_DAYS * 1440
+    if skips:
+        period += " of regular programming"
+
+    prev_pool = pool_of(rows_in(seq, takeovers, before), before["days"]) if before else {}
+    # Day and night are a property of the regular playlist, so that test always
+    # runs on regular time.
+    skew_from = regular_start(takeovers, regular_end, SKEW_WINDOW_DAYS)
+    skew_rows = rows_in(seq, takeovers,
+                        {"from": skew_from, "to": regular_end, "holiday": False})
+    stamp = lambda rows: [(datetime.fromtimestamp(m * 60, timezone.utc), sid) for m, sid in rows]
     span_rows = con.execute(
         "SELECT artist, song, min(ts_utc), max(ts_utc) FROM plays GROUP BY 1, 2"
     ).fetchall()
     rotation = build_rotation(
-        [(ts, songs_index[(a, s)]) for ts, a, s in rot_rows],
-        {songs_index[(a, s)]: n for a, s, n in prev_rows},
-        [(ts, songs_index[(a, s)]) for ts, a, s in skew_rows],
+        stamp(cur), prev_pool, stamp(skew_rows),
         {songs_index[(a, s)]: (f, l) for a, s, f, l in span_rows},
+        now["days"], before["days"] if before else ROTATION_WINDOW_DAYS,
     )
+    pool_ids = set(pool_of(cur, now["days"]))
+    regular_rows = rows_in(seq, takeovers, {
+        "from": regular_start(takeovers, regular_end, ROTATION_WINDOW_DAYS),
+        "to": regular_end, "holiday": False})
+    regular_rec = build_recurrence(squeeze(regular_rows, takeovers))
+    regular_pool = set(pool_of(regular_rows, ROTATION_WINDOW_DAYS))
+    rotation.update({
+        "holiday": active,
+        "period": period,
+        "skips_holiday": skips,
+        "has_previous": bool(before),
+        "regular_pool": len(regular_pool),
+        "n_paused": len(regular_pool - pool_ids) if active else 0,
+    })
+    rotation["daynight"]["skips_holiday"] = (
+        active or regular_end - skew_from > SKEW_WINDOW_DAYS * 1440)
+    holiday["regular_floor"] = regular_rec and regular_rec["p1"]
 
     # --- weekly debuts (songs first ever heard that week) ---
     debuts = con.execute("""
@@ -1184,8 +1461,9 @@ def main():
 
     # --- monthly playlist-shape trends -----------------------------------
     # top50_share = how concentrated the month was (December spikes: holiday
-    # music crowds everything else out). fresh_share = plays from songs that
-    # were not played at all the month before.
+    # music crowds everything else out, in the years it takes over). fresh_share =
+    # plays from songs that were not played at all the month before. The last
+    # column is the holiday share, which says when the others are seasonal.
     trends = con.execute("""
         WITH m AS (
             SELECT date_trunc('month', date_local)::DATE mo, artist, song, count(*) n
@@ -1197,11 +1475,15 @@ def main():
             SELECT c.mo, sum(c.n) fresh_plays FROM m c
             LEFT JOIN m p ON p.artist = c.artist AND p.song = c.song
                          AND p.mo = c.mo - INTERVAL 1 MONTH
-            WHERE p.song IS NULL GROUP BY 1)
+            WHERE p.song IS NULL GROUP BY 1),
+        hol AS (SELECT mo, sum(m.n) hol_plays FROM m JOIN holiday_songs USING (artist, song)
+                GROUP BY 1)
         SELECT tot.mo::VARCHAR, tot.plays, tot.distinct_songs,
                round(top50.top_plays::DOUBLE / tot.plays, 3),
-               round(coalesce(fresh.fresh_plays, 0)::DOUBLE / tot.plays, 3)
-        FROM tot JOIN top50 USING (mo) LEFT JOIN fresh USING (mo) ORDER BY 1
+               round(coalesce(fresh.fresh_plays, 0)::DOUBLE / tot.plays, 3),
+               round(coalesce(hol.hol_plays, 0)::DOUBLE / tot.plays, 3)
+        FROM tot JOIN top50 USING (mo) LEFT JOIN fresh USING (mo)
+        LEFT JOIN hol USING (mo) ORDER BY 1
     """).fetchall()
 
     n_plays, n_artists, first_day, last_day = con.execute("""
@@ -1240,13 +1522,9 @@ def main():
     ).fetchall()] if has_events else []
     # An outage is now a stretch with nothing at all in it, not merely no music.
     down = outage_spans(sorted(set(play_min) | {m for m, _ in events}))
-    pool_ids = {sid for sid, n in Counter(songs_index[(a, s)] for _, a, s in rot_rows
-                                          ).items() if n >= ROTATION_MIN_PLAYS}
-    seq = list(zip(play_min, sids))
-    recurrence = build_recurrence(
-        [(epoch_min(ts), songs_index[(a, s)]) for ts, a, s in rot_rows])
+    recurrence = build_recurrence(cur, now["days"]) if active else regular_rec
     records = build_records(con, seq, songs_out, songs_index,
-                            pool_ids, down, recurrence)
+                            pool_ids, down, recurrence, holiday, period)
     blank_days = sum((date.fromisoformat(b) - date.fromisoformat(a)).days + 1
                      for a, b in gaps)
     coverage = build_coverage(play_min, events, down, first_day, last_day, blank_days)
@@ -1261,8 +1539,11 @@ def main():
         "last_day": last_day,
         "last_play_utc_min": int(plays[-1][0]),
         "gaps": [[a, b] for a, b in gaps],
+        "outages": [[a, b] for a, b in down],
+        "thin": thin_spans(con),
+        "holiday": holiday,
         "weekly_debuts": [[w, n] for w, n in debuts],
-        "trends": [[mo, p, d, t, f] for mo, p, d, t, f in trends],
+        "trends": [list(r) for r in trends],
         "rotation": rotation,
         "recurrence": recurrence,
         "records": records,
@@ -1299,7 +1580,13 @@ def main():
     yt_plays = sum(row[3] for row in songs_out if row[4])
     print(f"youtube links: {n_yt:,}/{len(songs):,} songs, covering {yt_plays:,}/{n_plays:,} plays")
     dn = rotation["daynight"]
-    print(f"rotation pool (last {ROTATION_WINDOW_DAYS}d): {rotation['pool_size']} songs "
+    for s in holiday["seasons"]:
+        t = s["takeover"]
+        print(f"holiday {s['year']}: " + (
+            f"took over {t['from']} → {t['to'] or 'still running'}, {t['songs']} songs, "
+            f"{t['plays']:,} plays, floor {(t['floor'] or 0) / 60:.1f}h, returned {t['returned']}"
+            if t else f"mixed in, {pct_str(s['share'])} of plays 1–25 Dec"))
+    print(f"rotation pool ({period}): {rotation['pool_size']} songs "
           f"of {rotation['distinct_songs']} heard; +{rotation['n_entered']} in, "
           f"-{rotation['n_left']} out vs prior window")
     print(f"day/night: {dn['n_night']} night-skewed + {dn['n_day']} day-skewed of "

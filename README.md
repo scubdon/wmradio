@@ -30,7 +30,7 @@ The whole log is published with the site, regenerated on every build:
 
 Song identity is the `(artist, song)` pair.
 
-Play counts are lower bounds. About 75% of the clock hours in the span contain at least one logged play; most of the rest is the live-show grid rather than the logger. Until April 2026 the station ran three live shows on fixed daily slots (see below), and there are a couple of dozen genuine logger outages on top of that. The site's [Use the data](https://scubdon.github.io/wmradio/#dataSection) section lists every outage and explains how coverage is measured.
+Play counts are lower bounds. Most clock hours in the span contain at least one logged play (the site gives the current figure), and most of the rest is the live-show grid rather than the logger. Until April 2026 the station ran three live shows on fixed daily slots (see below), and there are a couple of dozen genuine logger outages on top of that. The site's [Use the data](https://scubdon.github.io/wmradio/#dataSection) section lists every outage and explains how coverage is measured.
 
 ## What the site works out
 
@@ -40,6 +40,10 @@ panel stating its thresholds and what it can't tell you.
 
 - **The rotation pool and its tiers** — how often each song comes round, and
   which tracks entered or were retired against the previous window.
+- **The holiday playlist** — in 2025 and 2026 holiday music replaced nearly the
+  whole playlist the day after Thanksgiving; in 2024 it was only mixed in. The
+  build detects a takeover from the log, reports the holiday rotation while it
+  runs, and steps over it afterwards so returning songs don't count as new.
 - **Day and night are different stations** — songs are tested against a
   station-wide night baseline on Central time, and far more of them skew than
   chance allows.
