@@ -302,7 +302,7 @@ def build_holiday(con, seq, takeovers, active, holiday):
     return {"active": active, "songs": sorted(holiday), "seasons": seasons}
 
 
-def build_rotation(cur_rows, prev_counts, skew_rows, spans, days, prev_days):
+def build_rotation(cur_rows, prev_counts, skew_rows, spans, days, prev_days, seasonal=()):
     """
     cur_rows:    (ts_utc, song_id) inside the rotation window
     prev_counts: {song_id: plays} for the window before it
@@ -310,6 +310,9 @@ def build_rotation(cur_rows, prev_counts, skew_rows, spans, days, prev_days):
     spans:       {song_id: (first_ts, last_ts)} over the whole log
     days:        length of the rotation window; 28 outside the holidays
     prev_days:   length of the window before it
+    seasonal:    holiday songs to leave out of entered/left, because on the
+                 regular playlist they come and go with the calendar, not
+                 because the station added or retired them
 
     No show/segment mapping: the published schedule can't be verified against
     the log (music runs straight through the blocks it says are talk), so
@@ -338,8 +341,8 @@ def build_rotation(cur_rows, prev_counts, skew_rows, spans, days, prev_days):
 
     # "In rotation" means the same thing on both sides of the comparison:
     # at least ROTATION_MIN_PLAYS per 28 days.
-    cur_ids = set(pool)
-    prev_ids = set(prev_counts)
+    cur_ids = set(pool) - set(seasonal)
+    prev_ids = set(prev_counts) - set(seasonal)
     entered = sorted(((sid, counts[sid]) for sid in cur_ids - prev_ids),
                      key=lambda x: -x[1])
     left = prev_ids - cur_ids
@@ -1433,6 +1436,10 @@ def main():
         stamp(cur), prev_pool, stamp(skew_rows),
         {songs_index[(a, s)]: (f, l) for a, s, f, l in span_rows},
         now["days"], before["days"] if before else ROTATION_WINDOW_DAYS,
+        # The Bangles' "Hazy Shade Of Winter" plays through November, so on
+        # regular time it would show as just added each autumn and dropped
+        # each January. During a takeover the holiday songs are the point.
+        seasonal=() if active else holiday_ids,
     )
     pool_ids = set(pool_of(cur, now["days"]))
     regular_rows = rows_in(seq, takeovers, {
