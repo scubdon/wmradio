@@ -1554,7 +1554,14 @@ function poolAt(end) {
   return pool;
 }
 function renderTurnover() {
-  const end = T[N - 1], back = end - turnoverBack * DAY_MS;
+  const end = T[N - 1];
+  let back = end - turnoverBack * DAY_MS;
+  // Back on the regular playlist, a date that lands inside the holiday weeks
+  // would compare it with the Christmas list and report the whole catalogue as
+  // new. Count back in regular days instead, stepping over the holidays the
+  // same way the rest of this section does.
+  const stepped = !takeoverAt(end) && !!takeoverAt(back);
+  if (stepped) back = regularStart(end, turnoverBack);
   const now = poolAt(end), then = poolAt(back);
   const holNow = !!takeoverAt(end), holThen = !!takeoverAt(back);
   let stayed = 0;
@@ -1562,10 +1569,15 @@ function renderTurnover() {
   const entered = now.size - stayed, left = then.size - stayed;
   const overlap = stayed / Math.max(1, new Set([...now, ...then]).size);
 
-  const label = turnoverBack === 365 ? "a year ago" : `${turnoverBack} days ago`;
+  const label = stepped ? shortDateFmt.format(new Date(back))
+    : turnoverBack === 365 ? "a year ago" : `${turnoverBack} days ago`;
   $("#turnoverSub").textContent =
-    `The rotation pool as it stands against the pool ${label}, using the same test at both ` +
-    `dates: ${META.rotation.base_min_plays} plays in ${META.rotation.base_days} days` +
+    (stepped
+      ? `The rotation pool as it stands against the pool on ${label}, ${turnoverBack} days ` +
+        `back once the holiday music is stepped over`
+      : `The rotation pool as it stands against the pool ${label}`) +
+    `, using the same test at both dates: ` +
+    `${META.rotation.base_min_plays} plays in ${META.rotation.base_days} days` +
     (holNow || holThen ? `, or the equivalent rate on a holiday playlist` : "") +
     `. How often does Walmart actually change its playlist?`;
 
