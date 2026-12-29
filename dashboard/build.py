@@ -658,7 +658,7 @@ date, you are comparing two different stations.
 Walmart Radio play log
 ======================
 
-Every song observed on the public in-store Walmart Radio stream, logged by
+Every song observed on Walmart Radio's public online stream, logged by
 polling its metadata endpoint once a minute and recording each track change.
 
   Coverage    {meta['first_day']} to {meta['last_day']} ({c['span_days']:,} days)

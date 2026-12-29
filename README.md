@@ -2,7 +2,7 @@
 
 **→ [scubdon.github.io/wmradio](https://scubdon.github.io/wmradio/)**
 
-(Almost) every song the in-store Walmart Radio stream has played since May 2024,
+(Almost) every song Walmart Radio's public online stream has played since May 2024,
 logged minute by minute and refreshed every eight hours.
 
 This is an independent, non-commercial record of a public broadcast, compiled by
