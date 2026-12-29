@@ -92,6 +92,16 @@ header.site { padding: 40px 0 8px; }
 header.site h1 { font-size: 30px; font-weight: 700; margin: 0 0 6px; letter-spacing: -0.02em; }
 header.site p { margin: 0; color: var(--ink-2); max-width: 62ch; }
 header.site .fineprint { color: var(--muted); font-size: 13px; margin-top: 8px; }
+/* "Where this data comes from" note under the hero: the log is the online
+   stream, which in-store audio doesn't always match. */
+header.site .sourcenote {
+  margin-top: 20px; padding: 12px 14px; border-radius: 8px;
+  background: var(--surface-1); border: 1px solid var(--border);
+  border-left: 3px solid var(--series-2);
+}
+header.site .sourcenote p { max-width: 78ch; font-size: 14px; line-height: 1.5; }
+header.site .sourcenote strong { color: var(--ink); }
+header.site .sourcenote a { color: var(--accent-ink); }
 .hero { display: flex; gap: 22px; align-items: center; }
 .hero-art {
   width: 168px; height: 168px; flex: none; border-radius: 12px; display: block;
